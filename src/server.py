@@ -15,6 +15,7 @@ from io import BytesIO
 from pathlib import Path
 from types import FrameType
 from typing import Awaitable, Callable, Literal
+from uuid import uuid4
 
 import uvicorn
 from fastapi import (
@@ -27,13 +28,21 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from default_configs import DEFAULT_GENERATION_CONFIG, GenerationParametersConfig
+from file_vault import (
+    FileVaultContextMiddleware,
+    FileVaultError,
+    add_error_handler,
+    enabled as vault_enabled,
+    publish_bytes,
+    set_bearer_token,
+)
 from gen_facades import generate_facade_scene
 from gen_wall import release_generation_memory
 from request_control import (
@@ -341,6 +350,7 @@ class WebSocketGenerationParameters(BaseModel):
 
 
 class WebSocketGenerationStart(BaseModel):
+    access_token: str | None = Field(default=None, repr=False)
     type: Literal["generate"]
     parameters: WebSocketGenerationParameters
     input_model: WebSocketFileDescription
@@ -512,6 +522,8 @@ class HttpGenerationAcceptanceLoggingMiddleware:
         await self.app(scope, receive, send)
 
 
+app.add_middleware(FileVaultContextMiddleware)
+add_error_handler(app)
 app.add_middleware(HttpGenerationAcceptanceLoggingMiddleware)
 
 
@@ -640,6 +652,15 @@ async def generate(
             await disconnect_monitor
 
     filename = _normalize_output_filename(config.output_filename)
+    if vault_enabled():
+        try:
+            file = await asyncio.to_thread(publish_bytes, glb_bytes, {
+                "name": "facade_scene", "filename": filename, "mime_type": "model/gltf-binary",
+                "source_service": "facades-3d", "role": "result",
+            }, key=uuid4().hex)
+        except FileVaultError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from None
+        return JSONResponse(file)
     return Response(
         content=glb_bytes,
         media_type="model/gltf-binary",
@@ -960,6 +981,19 @@ async def _handle_websocket_generation(
             return
 
         filename = _normalize_output_filename(config.output_filename)
+        if vault_enabled():
+            try:
+                file = await asyncio.to_thread(publish_bytes, glb_bytes, {
+                    "name": "facade_scene", "filename": filename, "mime_type": "model/gltf-binary",
+                    "source_service": "facades-3d", "role": "result",
+                }, key=uuid4().hex)
+            except FileVaultError as exc:
+                await _send_websocket_error(websocket, exc.status_code, str(exc))
+                return
+            await websocket.send_json({"type": "file", **file})
+            await websocket.send_json({"type": "completed"})
+            await websocket.close(code=1000)
+            return
         chunk_count = math.ceil(len(glb_bytes) / WEBSOCKET_BINARY_CHUNK_SIZE)
         await websocket.send_json(
             {
@@ -1016,6 +1050,8 @@ async def websocket_generate(websocket: WebSocket) -> None:
     try:
         raw_message = await websocket.receive_json()
         start_message = WebSocketGenerationStart(**raw_message)
+        if vault_enabled() and start_message.access_token:
+            set_bearer_token(start_message.access_token)
     except WebSocketDisconnect:
         logger.info("WebSocket generation client disconnected before request start")
         return

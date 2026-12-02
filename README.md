@@ -247,6 +247,11 @@ Number of objects (buildings) in one file and number of faces in one object (bui
 
 Server accepts requests via HTTP REST API or WebSocket messages. For more details about API and server behavior refer [API.md](./API.md). You can also run API tests with [`api_test_client.py`](./test/api_test_client.py).
 
+## File Vault
+
+Generated files are stored in File Vault when `FILE_VAULT_URL` is set. See
+[client contract, settings and Keycloak setup](FILE_VAULT.md).
+
 ## Limitations
 
 This work has got several limitations:
